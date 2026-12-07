@@ -99,7 +99,8 @@ async function walkAssets(root, project, results) {
       modifiedAt: stat.mtimeMs,
       projectId: project.id,
       projectName: project.name,
-      ...(state.assetMetadata[fullPath] || { tags: [], favorite: false, collection: "" }),
+      ...(state.assetMetadata[fullPath] || { tags: [], favorite: false, collection: "", archived: false }),
+      archived: state.assetMetadata[fullPath]?.archived === true,
     });
   }
 }
@@ -315,16 +316,30 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle("asset:metadata", async (_event, filePath, metadata) => {
     await resolveAllowedPath(filePath);
-    const current = state.assetMetadata[filePath] || { tags: [], favorite: false, collection: "" };
+    const current = state.assetMetadata[filePath] || { tags: [], favorite: false, collection: "", archived: false };
     state.assetMetadata[filePath] = {
       ...current,
       ...metadata,
       tags: Array.isArray(metadata.tags) ? metadata.tags.filter((tag) => typeof tag === "string").slice(0, 40) : current.tags,
       favorite: typeof metadata.favorite === "boolean" ? metadata.favorite : current.favorite,
       collection: typeof metadata.collection === "string" ? metadata.collection.slice(0, 100) : current.collection,
+      archived: typeof metadata.archived === "boolean" ? metadata.archived : current.archived,
     };
     await saveState();
     return state.assetMetadata[filePath];
+  });
+  ipcMain.handle("asset:archive-many", async (_event, filePaths, archived) => {
+    if (!Array.isArray(filePaths) || filePaths.length === 0 || filePaths.length > 48 || typeof archived !== "boolean") {
+      throw new Error("Select between 1 and 48 assets to archive or restore.");
+    }
+    const uniquePaths = [...new Set(filePaths)];
+    for (const filePath of uniquePaths) await resolveAllowedPath(filePath);
+    for (const filePath of uniquePaths) {
+      const current = state.assetMetadata[filePath] || { tags: [], favorite: false, collection: "", archived: false };
+      state.assetMetadata[filePath] = { ...current, archived };
+    }
+    await saveState();
+    return uniquePaths.length;
   });
   ipcMain.handle("asset:text", async (_event, filePath) => {
     const allowedPath = await resolveAllowedPath(filePath);

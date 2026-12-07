@@ -1,9 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  AudioLines, Box, Braces, ChevronDown, ChevronRight, CircleHelp, Clock3, Code2,
-  Folder, FolderOpen, Grid2X2, Heart, Image, Layers3, ListFilter, MoreHorizontal,
-  PackageOpen, Plus, Search, Settings2, Star, Tag, X,
+  Archive, ArchiveRestore, AudioLines, Box, Braces, CheckSquare, ChevronDown, ChevronRight,
+  CircleHelp, Clock3, Code2, Folder, FolderOpen, Grid2X2, Heart, Image, Layers3,
+  ListFilter, MoreHorizontal, PackageOpen, Palette, Plus, Search, Settings2, Square, Star, Tag, X,
 } from "lucide-react";
 import hljs from "highlight.js/lib/core";
 import csharp from "highlight.js/lib/languages/csharp";
@@ -38,9 +38,10 @@ type Asset = {
   tags: string[];
   favorite: boolean;
   collection: string;
+  archived: boolean;
 };
 type Library = { projects: Project[]; assets: Asset[]; blenderPath: string };
-type Metadata = Partial<Pick<Asset, "tags" | "favorite" | "collection">>;
+type Metadata = Partial<Pick<Asset, "tags" | "favorite" | "collection" | "archived">>;
 
 declare global {
   interface Window {
@@ -51,6 +52,7 @@ declare global {
       cloneGithub: (url: string) => Promise<Project | null>;
       removeProject: (id: string) => Promise<Library>;
       updateMetadata: (path: string, metadata: Metadata) => Promise<Metadata>;
+      archiveAssets: (paths: string[], archived: boolean) => Promise<number>;
       readText: (path: string) => Promise<string>;
       getAssetUrl: (path: string) => Promise<string>;
       getModelPreviewUrl: (path: string) => Promise<string>;
@@ -59,12 +61,67 @@ declare global {
   }
 }
 
-type Category = "All assets" | "Models" | "Images" | "Audio" | "Scripts" | "Favorites";
+type Category = "All assets" | "Models" | "Images" | "Audio" | "Scripts" | "Favorites" | "Archived";
+type Theme = "dark" | "light";
+type Palette = {
+  primary: string;
+  secondary: string;
+  background: string;
+  surface: string;
+  font: string;
+  mutedFont: string;
+};
+type Appearance = { theme: Theme; palette: Palette };
 const MODEL_EXTENSIONS = new Set(["blend", "fbx", "obj", "gltf", "glb"]);
 const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff"]);
 const AUDIO_EXTENSIONS = new Set(["wav", "mp3", "ogg", "m4a", "flac", "aiff"]);
 const CODE_EXTENSIONS = new Set(["cs", "js", "ts", "json", "shader", "compute", "hlsl", "cginc", "glsl", "xml", "yaml", "yml", "txt", "md"]);
-const CATEGORIES: Category[] = ["All assets", "Models", "Images", "Audio", "Scripts", "Favorites"];
+const CATEGORIES: Category[] = ["All assets", "Models", "Images", "Audio", "Scripts", "Favorites", "Archived"];
+const PAGE_SIZE = 48;
+const DEFAULT_PALETTES: Record<Theme, Palette> = {
+  dark: {
+    primary: "#a986f6",
+    secondary: "#7156a9",
+    background: "#1a1b1e",
+    surface: "#202125",
+    font: "#d7d9de",
+    mutedFont: "#92959d",
+  },
+  light: {
+    primary: "#8867c4",
+    secondary: "#7554af",
+    background: "#f5f6f8",
+    surface: "#ffffff",
+    font: "#30323a",
+    mutedFont: "#70747d",
+  },
+};
+
+function isHexColor(value: unknown): value is string {
+  return typeof value === "string" && /^#[\da-f]{6}$/i.test(value);
+}
+
+function loadAppearance(): Appearance {
+  const savedTheme = localStorage.getItem("assetVault.theme");
+  const theme: Theme = savedTheme === "light" ? "light" : "dark";
+  try {
+    const savedPalette = JSON.parse(localStorage.getItem("assetVault.palette") || "null") as Partial<Palette> | null;
+    const defaults = DEFAULT_PALETTES[theme];
+    return {
+      theme,
+      palette: {
+        primary: isHexColor(savedPalette?.primary) ? savedPalette.primary : defaults.primary,
+        secondary: isHexColor(savedPalette?.secondary) ? savedPalette.secondary : defaults.secondary,
+        background: isHexColor(savedPalette?.background) ? savedPalette.background : defaults.background,
+        surface: isHexColor(savedPalette?.surface) ? savedPalette.surface : defaults.surface,
+        font: isHexColor(savedPalette?.font) ? savedPalette.font : defaults.font,
+        mutedFont: isHexColor(savedPalette?.mutedFont) ? savedPalette.mutedFont : defaults.mutedFont,
+      },
+    };
+  } catch {
+    return { theme, palette: { ...DEFAULT_PALETTES[theme] } };
+  }
+}
 
 function categoryOf(asset: Asset): Exclude<Category, "All assets" | "Favorites"> | "Other" {
   if (MODEL_EXTENSIONS.has(asset.extension)) return "Models";
@@ -94,23 +151,32 @@ function iconFor(asset: Asset) {
 
 function App() {
   const [library, setLibrary] = useState<Library>({ projects: [], assets: [], blenderPath: "" });
+  const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
+  const theme = appearance.theme;
+  const palette = appearance.palette;
   const [activeCategory, setActiveCategory] = useState<Category>("All assets");
   const [activeProject, setActiveProject] = useState<string>("all");
   const [activeCollection, setActiveCollection] = useState<string>("all");
   const [query, setQuery] = useState("");
+  const [fileTypeRegex, setFileTypeRegex] = useState("");
   const [selected, setSelected] = useState<Asset | null>(null);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedAssetPaths, setSelectedAssetPaths] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
   const [githubUrl, setGithubUrl] = useState("");
   const [showGithub, setShowGithub] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
   const [groupByProject, setGroupByProject] = useState(false);
   const [showCollections, setShowCollections] = useState(true);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [sortMode, setSortMode] = useState<"name" | "modified">("name");
+  const [currentPage, setCurrentPage] = useState(1);
   const [tagEditor, setTagEditor] = useState(false);
   const [collectionEditor, setCollectionEditor] = useState(false);
+  const mainContentRef = useRef<HTMLDivElement>(null);
 
   const refresh = async (keepSelection = true) => {
     setError("");
@@ -129,23 +195,73 @@ function App() {
 
   useEffect(() => { void refresh(false); }, []);
   useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("assetVault.theme", theme);
+    localStorage.setItem("assetVault.palette", JSON.stringify(palette));
+    document.documentElement.style.setProperty("--custom-primary", palette.primary);
+    document.documentElement.style.setProperty("--custom-secondary", palette.secondary);
+    document.documentElement.style.setProperty("--custom-background", palette.background);
+    document.documentElement.style.setProperty("--custom-surface", palette.surface);
+    document.documentElement.style.setProperty("--custom-font", palette.font);
+    document.documentElement.style.setProperty("--custom-muted-font", palette.mutedFont);
+  }, [theme, palette]);
+  useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(""), 3000);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const collections = useMemo(() => [...new Set(library.assets.map((asset) => asset.collection).filter(Boolean))].sort(), [library.assets]);
+  const collections = useMemo(
+    () => [...new Set(library.assets.filter((asset) => !asset.archived).map((asset) => asset.collection).filter(Boolean))].sort(),
+    [library.assets],
+  );
+  const parsedFileTypeRegex = useMemo(() => {
+    if (!fileTypeRegex.trim()) return { regex: null as RegExp | null, error: "" };
+    try {
+      return { regex: new RegExp(fileTypeRegex, "i"), error: "" };
+    } catch (reason) {
+      return { regex: null, error: reason instanceof Error ? reason.message : "Invalid regular expression." };
+    }
+  }, [fileTypeRegex]);
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return library.assets.filter((asset) => {
+      if (parsedFileTypeRegex.error) return false;
+      if (activeCategory === "Archived" ? !asset.archived : asset.archived) return false;
       if (activeCategory === "Favorites" && !asset.favorite) return false;
-      if (activeCategory !== "All assets" && activeCategory !== "Favorites" && categoryOf(asset) !== activeCategory) return false;
+      if (activeCategory !== "All assets" && activeCategory !== "Favorites" && activeCategory !== "Archived" && categoryOf(asset) !== activeCategory) return false;
       if (activeProject !== "all" && asset.projectId !== activeProject) return false;
       if (activeCollection === "uncategorized" && asset.collection) return false;
       if (activeCollection !== "all" && activeCollection !== "uncategorized" && asset.collection !== activeCollection) return false;
+      if (parsedFileTypeRegex.regex && !parsedFileTypeRegex.regex.test(asset.name) && !parsedFileTypeRegex.regex.test(asset.extension)) return false;
       return !needle || [asset.name, asset.projectName, asset.extension, ...asset.tags].some((value) => value.toLowerCase().includes(needle));
     }).sort((a, b) => sortMode === "modified" ? b.modifiedAt - a.modifiedAt : a.name.localeCompare(b.name));
-  }, [library.assets, activeCategory, activeProject, activeCollection, query, sortMode]);
+  }, [library.assets, activeCategory, activeProject, activeCollection, query, fileTypeRegex, parsedFileTypeRegex, sortMode]);
+
+  const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const pageAssets = useMemo(
+    () => filtered.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE),
+    [filtered, currentPage],
+  );
+  const firstVisibleAsset = filtered.length === 0 ? 0 : (currentPage - 1) * PAGE_SIZE + 1;
+  const lastVisibleAsset = Math.min(currentPage * PAGE_SIZE, filtered.length);
+
+  useEffect(() => {
+    setCurrentPage(1);
+    setSelectedAssetPaths(new Set());
+  }, [activeCategory, activeProject, activeCollection, query, fileTypeRegex, sortMode, groupByProject]);
+
+  useEffect(() => {
+    if (currentPage > pageCount) setCurrentPage(pageCount);
+  }, [currentPage, pageCount]);
+  useEffect(() => {
+    setSelectedAssetPaths(new Set());
+  }, [currentPage]);
+
+  const changePage = (page: number) => {
+    setCurrentPage(Math.max(1, Math.min(page, pageCount)));
+    mainContentRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const updateMetadata = async (asset: Asset, metadata: Metadata) => {
     try {
@@ -191,12 +307,62 @@ function App() {
     }
   };
 
+  const toggleAssetSelection = (assetPath: string) => {
+    setSelectedAssetPaths((current) => {
+      const next = new Set(current);
+      if (next.has(assetPath)) next.delete(assetPath);
+      else next.add(assetPath);
+      return next;
+    });
+  };
+
+  const toggleVisibleSelection = () => {
+    const pagePaths = pageAssets.map((asset) => asset.path);
+    const allSelected = pagePaths.length > 0 && pagePaths.every((assetPath) => selectedAssetPaths.has(assetPath));
+    setSelectedAssetPaths((current) => {
+      const next = new Set(current);
+      for (const assetPath of pagePaths) {
+        if (allSelected) next.delete(assetPath);
+        else next.add(assetPath);
+      }
+      return next;
+    });
+  };
+
+  const archiveSelectedAssets = async () => {
+    if (selectedAssetPaths.size === 0) return;
+    const archived = activeCategory !== "Archived";
+    setBusy(archived ? "Archiving assets" : "Restoring assets");
+    setError("");
+    try {
+      const count = await window.assetVault.archiveAssets([...selectedAssetPaths], archived);
+      setSelectedAssetPaths(new Set());
+      setSelectionMode(false);
+      setSelected(null);
+      await refresh(false);
+      setToast(`${count} asset${count === 1 ? "" : "s"} ${archived ? "archived" : "restored"}`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const setThemeMode = (nextTheme: Theme) => {
+    setAppearance({ theme: nextTheme, palette: { ...DEFAULT_PALETTES[nextTheme] } });
+  };
+
+  const setPaletteColor = (key: keyof Palette, value: string) => {
+    if (!isHexColor(value)) return;
+    setAppearance((current) => ({ ...current, palette: { ...current.palette, [key]: value } }));
+  };
+
   const groupedAssets = useMemo(() => {
     if (!groupByProject) return [];
     const groups = new Map<string, Asset[]>();
-    for (const asset of filtered) groups.set(asset.projectName, [...(groups.get(asset.projectName) || []), asset]);
+    for (const asset of pageAssets) groups.set(asset.projectName, [...(groups.get(asset.projectName) || []), asset]);
     return [...groups.entries()];
-  }, [filtered, groupByProject]);
+  }, [pageAssets, groupByProject]);
 
   return (
     <div className="app-shell">
@@ -207,14 +373,13 @@ function App() {
         <span className="titlebar-caption">Unity library</span>
         <div className="titlebar-spacer" />
         <span className="titlebar-status"><span className="status-dot" /> Local library</span>
-        <button className="icon-button titlebar-help" title="About Asset Vault"><CircleHelp size={15} /></button>
       </header>
 
       <div className="workspace">
         <aside className="activity-rail">
           <div className="rail-active"><Layers3 size={20} /></div>
           <div className="rail-spacer" />
-          <button className="rail-button" title="Settings" onClick={() => document.getElementById("settings")?.scrollIntoView({ behavior: "smooth" })}><Settings2 size={19} /></button>
+          <button className={`rail-button ${showSettings ? "active" : ""}`} title="Settings" aria-label="Open settings" onClick={() => setShowSettings(true)}><Settings2 size={19} /></button>
         </aside>
 
         <aside className="sidebar">
@@ -245,20 +410,11 @@ function App() {
             <button className={activeCollection === "uncategorized" ? "active" : ""} onClick={() => setActiveCollection("uncategorized")}><Tag size={15} /><span>Uncategorized</span></button>
             {collections.map((collection) => <button key={collection} className={activeCollection === collection ? "active" : ""} onClick={() => setActiveCollection(collection)}><Folder size={15} /><span>{collection}</span></button>)}
           </div>}
-          <div className="sidebar-footer">
-            <div className="sidebar-section-heading"><span>BLENDER PREVIEWS</span></div>
-            <div className="blender-setting" id="settings">
-              <span className={`blender-dot ${library.blenderPath ? "ready" : ""}`} />
-              <span title={library.blenderPath || "Blender not configured"}>{library.blenderPath ? "Blender ready" : "Blender not set"}</span>
-              <button className="icon-button small" onClick={() => void chooseBlender()} title="Choose Blender executable"><Settings2 size={14} /></button>
-            </div>
-            <p className="blender-hint">Required to preview .blend models.</p>
-          </div>
         </aside>
 
         <main className="main-panel">
           <div className="breadcrumb"><span>Asset Vault</span><ChevronRight size={13} /><span>{activeProject === "all" ? "All projects" : library.projects.find((item) => item.id === activeProject)?.name}</span><span className="breadcrumb-trailing">{activeCategory}</span></div>
-          <div className="main-content">
+          <div className="main-content" ref={mainContentRef}>
             <div className="page-heading">
               <div><p className="eyebrow">YOUR CREATIVE LIBRARY</p><h1>{activeProject === "all" ? "Assets" : library.projects.find((item) => item.id === activeProject)?.name}</h1><p className="page-subtitle">Browse and organize assets from your Unity projects.</p></div>
               <div className="header-actions">
@@ -281,34 +437,73 @@ function App() {
             <div className="stats-row">
               <div className="stat-card"><span className="stat-icon"><PackageOpen size={16} /></span><span className="stat-number">{library.assets.length}</span><span className="stat-label">Total assets</span></div>
               <div className="stat-card"><span className="stat-icon purple"><Folder size={16} /></span><span className="stat-number">{library.projects.length}</span><span className="stat-label">Projects</span></div>
-              <div className="stat-card"><span className="stat-icon amber"><Heart size={16} /></span><span className="stat-number">{library.assets.filter((asset) => asset.favorite).length}</span><span className="stat-label">Favorites</span></div>
+              <div className="stat-card"><span className="stat-icon amber"><Heart size={16} /></span><span className="stat-number">{library.assets.filter((asset) => asset.favorite && !asset.archived).length}</span><span className="stat-label">Favorites</span></div>
               <div className="stat-card"><span className="stat-icon green"><Clock3 size={16} /></span><span className="stat-number">{new Set(library.assets.map((asset) => asset.extension)).size}</span><span className="stat-label">File types</span></div>
             </div>
 
             <div className="category-row">
-              <div className="category-tabs">{CATEGORIES.map((category) => <button key={category} className={activeCategory === category ? "active" : ""} onClick={() => setActiveCategory(category)}>{category === "Favorites" && <Star size={14} />}{category}<span className="tab-count">{category === "All assets" ? library.assets.length : category === "Favorites" ? library.assets.filter((asset) => asset.favorite).length : library.assets.filter((asset) => categoryOf(asset) === category).length}</span></button>)}</div>
+              <div className="category-tabs">{CATEGORIES.map((category) => {
+                const visibleAssets = library.assets.filter((asset) => !asset.archived);
+                const count = category === "All assets"
+                  ? visibleAssets.length
+                  : category === "Archived"
+                    ? library.assets.filter((asset) => asset.archived).length
+                    : category === "Favorites"
+                      ? visibleAssets.filter((asset) => asset.favorite).length
+                      : visibleAssets.filter((asset) => categoryOf(asset) === category).length;
+                return <button key={category} className={activeCategory === category ? "active" : ""} onClick={() => setActiveCategory(category)}>
+                  {category === "Favorites" ? <Star size={14} /> : category === "Archived" ? <Archive size={14} /> : null}
+                  {category}<span className="tab-count">{count}</span>
+                </button>;
+              })}</div>
               <div className="view-tools"><span className="result-count">{filtered.length} items</span><button className={`icon-button ${viewMode === "grid" ? "selected" : ""}`} title="Grid view" onClick={() => setViewMode("grid")}><Grid2X2 size={15} /></button><button className={`icon-button ${viewMode === "list" ? "selected" : ""}`} title="List view" onClick={() => setViewMode("list")}><ListFilter size={15} /></button><button className={`icon-button ${groupByProject ? "selected" : ""}`} title="Group by project" onClick={() => setGroupByProject((value) => !value)}><Layers3 size={15} /></button></div>
             </div>
 
             <div className="toolbar">
-              <div className="search-box"><Search size={15} /><input placeholder="Search assets, projects, tags..." value={query} onChange={(event) => setQuery(event.target.value)} /><kbd>⌘ K</kbd></div>
-              <div className="toolbar-filter"><ListFilter size={14} /><span>{activeCollection === "all" ? "All collections" : activeCollection === "uncategorized" ? "Uncategorized" : activeCollection}</span><ChevronDown size={13} /></div>
+              <div className="search-box"><Search size={15} /><input placeholder="Search assets, projects, tags..." value={query} onChange={(event) => setQuery(event.target.value)} /></div>
+              <div className={`regex-box ${parsedFileTypeRegex.error ? "invalid" : ""}`} title="Case-insensitive regular expression against file name or extension"><Braces size={14} /><input aria-label="File type regex" placeholder="Type regex: (fbx|obj)$" value={fileTypeRegex} onChange={(event) => setFileTypeRegex(event.target.value)} /><button className="regex-info" title="Match the file name or extension, for example: \\.(fbx|obj)$" onClick={() => setFileTypeRegex("\\.(fbx|obj)$")}><CircleHelp size={13} /></button></div>
               <button className="sort-button" onClick={() => setSortMode((value) => value === "name" ? "modified" : "name")}>{sortMode === "name" ? "Name A–Z" : "Recently modified"} <ChevronDown size={13} /></button>
+            </div>
+            {parsedFileTypeRegex.error && <div className="regex-error" role="alert">Invalid file type regex: {parsedFileTypeRegex.error}</div>}
+            <div className="selection-toolbar">
+              <button className={`secondary-button compact ${selectionMode ? "selection-active" : ""}`} onClick={() => {
+                setSelectionMode((current) => !current);
+                setSelectedAssetPaths(new Set());
+                if (!selectionMode) setSelected(null);
+              }}>{selectionMode ? <CheckSquare size={14} /> : <Square size={14} />}{selectionMode ? "Cancel selection" : "Select assets"}</button>
+              {selectionMode && <>
+                <button className="text-button select-page-button" onClick={toggleVisibleSelection}>
+                  {pageAssets.length > 0 && pageAssets.every((asset) => selectedAssetPaths.has(asset.path)) ? "Clear page" : "Select page"}
+                </button>
+                <span className="selection-count">{selectedAssetPaths.size} selected</span>
+                {selectedAssetPaths.size > 0 && <button className="secondary-button compact archive-action" onClick={() => void archiveSelectedAssets()}>
+                  {activeCategory === "Archived" ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                  {activeCategory === "Archived" ? "Restore selected" : "Archive selected"}
+                </button>}
+              </>}
             </div>
 
             <section className="asset-results">
               {loading ? <div className="empty-state"><span className="spinner" /><p>Loading your library...</p></div> :
                 library.projects.length === 0 ? <div className="empty-state welcome-state"><div className="welcome-icon"><Layers3 size={28} /></div><h2>Your asset library starts here</h2><p>Add a Unity project folder, scan a parent folder, or clone a public GitHub repository.</p><div className="welcome-actions"><button className="primary-button" onClick={addFolder}><Plus size={15} /> Add project</button><button className="secondary-button" onClick={scanParent}><Search size={15} /> Scan for projects</button></div></div> :
                 filtered.length === 0 ? <div className="empty-state"><div className="empty-icon"><Search size={22} /></div><h3>No matching assets</h3><p>Try a different search or category.</p></div> :
-                groupByProject ? groupedAssets.map(([name, assets]) => <div className="asset-group" key={name}><h3><ChevronDown size={14} />{name}<span>{assets.length}</span></h3><AssetGrid assets={assets} viewMode={viewMode} selected={selected} onSelect={setSelected} onFavorite={(asset) => void updateMetadata(asset, { favorite: !asset.favorite })} /></div>) :
-                <AssetGrid assets={filtered} viewMode={viewMode} selected={selected} onSelect={setSelected} onFavorite={(asset) => void updateMetadata(asset, { favorite: !asset.favorite })} />}
+                groupByProject ? groupedAssets.map(([name, assets]) => <div className="asset-group" key={name}><h3><ChevronDown size={14} />{name}<span>{assets.length}</span></h3><AssetGrid assets={assets} viewMode={viewMode} selected={selected} selectionMode={selectionMode} selectedPaths={selectedAssetPaths} onToggleSelection={toggleAssetSelection} onSelect={setSelected} onFavorite={(asset) => void updateMetadata(asset, { favorite: !asset.favorite })} /></div>) :
+                <AssetGrid assets={pageAssets} viewMode={viewMode} selected={selected} selectionMode={selectionMode} selectedPaths={selectedAssetPaths} onToggleSelection={toggleAssetSelection} onSelect={setSelected} onFavorite={(asset) => void updateMetadata(asset, { favorite: !asset.favorite })} />}
             </section>
+            {!loading && filtered.length > PAGE_SIZE && <nav className="pagination" aria-label="Asset pages">
+              <span className="pagination-summary">Showing {firstVisibleAsset}–{lastVisibleAsset} of {filtered.length} assets</span>
+              <div className="pagination-controls">
+                <button className="secondary-button compact" onClick={() => changePage(currentPage - 1)} disabled={currentPage === 1}>Previous</button>
+                <span className="pagination-page">Page {currentPage} of {pageCount}</span>
+                <button className="secondary-button compact" onClick={() => changePage(currentPage + 1)} disabled={currentPage === pageCount}>Next</button>
+              </div>
+            </nav>}
           </div>
         </main>
 
         {selected && <aside className="inspector">
           <div className="inspector-header"><span>PREVIEW</span><button className="icon-button" onClick={() => setSelected(null)} title="Close preview"><X size={16} /></button></div>
-          <div className="preview-region"><AssetPreview asset={selected} blenderPath={library.blenderPath} onConfigureBlender={chooseBlender} /></div>
+          <div className="preview-region"><AssetPreview asset={selected} blenderPath={library.blenderPath} theme={theme} onConfigureBlender={chooseBlender} /></div>
           <div className="inspector-content">
             <div className="inspector-title-row"><div className="inspector-file-icon">{iconFor(selected)}</div><div className="inspector-title"><h2 title={selected.name}>{selected.name}</h2><span>.{selected.extension} asset</span></div><button className={`icon-button favorite-button ${selected.favorite ? "favorited" : ""}`} title={selected.favorite ? "Remove from favorites" : "Add to favorites"} onClick={() => void updateMetadata(selected, { favorite: !selected.favorite })}><Heart size={17} fill={selected.favorite ? "currentColor" : "none"} /></button></div>
             <div className="detail-section"><h3>DETAILS</h3><Detail label="Project" value={selected.projectName} /><Detail label="File size" value={formatSize(selected.size)} /><Detail label="Modified" value={formatDate(selected.modifiedAt)} /><Detail label="Location" value={selected.path} title={selected.path} /></div>
@@ -318,8 +513,16 @@ function App() {
           <div className="inspector-footer"><span className="status-dot" /> Indexed from {selected.projectName}</div>
         </aside>}
       </div>
-
-      <footer className="statusbar"><div><span className="statusbar-brand"><Layers3 size={12} /> ASSET VAULT</span><span>{library.projects.length} projects</span><span>{library.assets.length} indexed files</span></div><div><span>Windows</span><span>Local index</span></div></footer>
+      {showSettings && <SettingsModal
+        theme={theme}
+        palette={palette}
+        blenderPath={library.blenderPath}
+        onClose={() => setShowSettings(false)}
+        onThemeChange={setThemeMode}
+        onColorChange={setPaletteColor}
+        onReset={() => setAppearance({ theme, palette: { ...DEFAULT_PALETTES[theme] } })}
+        onChooseBlender={chooseBlender}
+      />}
       {toast && <div className="toast"><span className="toast-check">✓</span>{toast}</div>}
     </div>
   );
@@ -329,19 +532,39 @@ function GitHubMark() {
   return <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 .5a7.5 7.5 0 0 0-2.37 14.62c.38.07.51-.16.51-.36v-1.4c-2.08.45-2.52-.88-2.52-.88-.34-.86-.83-1.1-.83-1.1-.68-.46.05-.45.05-.45.75.05 1.14.77 1.14.77.67 1.14 1.75.81 2.18.62.07-.48.26-.81.47-1-1.66-.19-3.41-.83-3.41-3.7 0-.82.29-1.49.77-2.02-.08-.19-.33-.96.07-2 0 0 .63-.2 2.06.77a7.1 7.1 0 0 1 3.75 0c1.43-.97 2.06-.77 2.06-.77.4 1.04.15 1.81.07 2 .48.53.77 1.2.77 2.02 0 2.88-1.75 3.51-3.42 3.7.27.23.5.68.5 1.37v2.03c0 .2.13.44.52.36A7.5 7.5 0 0 0 8 .5Z" /></svg>;
 }
 
-function AssetGrid({ assets, viewMode, selected, onSelect, onFavorite }: {
+function AssetGrid({ assets, viewMode, selected, selectionMode, selectedPaths, onToggleSelection, onSelect, onFavorite }: {
   assets: Asset[];
   viewMode: "grid" | "list";
   selected: Asset | null;
+  selectionMode: boolean;
+  selectedPaths: Set<string>;
+  onToggleSelection: (assetPath: string) => void;
   onSelect: (asset: Asset) => void;
   onFavorite: (asset: Asset) => void;
 }) {
   return <div className={`asset-grid ${viewMode === "list" ? "list-view" : ""}`}>
-    {assets.map((asset) => <AssetCard key={asset.path} asset={asset} selected={selected?.path === asset.path} onSelect={() => onSelect(asset)} onFavorite={() => onFavorite(asset)} />)}
+    {assets.map((asset) => <AssetCard
+      key={asset.path}
+      asset={asset}
+      selected={selected?.path === asset.path}
+      selectionMode={selectionMode}
+      checked={selectedPaths.has(asset.path)}
+      onToggleSelection={() => onToggleSelection(asset.path)}
+      onSelect={() => onSelect(asset)}
+      onFavorite={() => onFavorite(asset)}
+    />)}
   </div>;
 }
 
-function AssetCard({ asset, selected, onSelect, onFavorite }: { asset: Asset; selected: boolean; onSelect: () => void; onFavorite: () => void }) {
+function AssetCard({ asset, selected, selectionMode, checked, onToggleSelection, onSelect, onFavorite }: {
+  asset: Asset;
+  selected: boolean;
+  selectionMode: boolean;
+  checked: boolean;
+  onToggleSelection: () => void;
+  onSelect: () => void;
+  onFavorite: () => void;
+}) {
   const [thumbnail, setThumbnail] = useState("");
   useEffect(() => {
     let active = true;
@@ -351,16 +574,75 @@ function AssetCard({ asset, selected, onSelect, onFavorite }: { asset: Asset; se
     return () => { active = false; };
   }, [asset.path, asset.extension]);
   const isModel = MODEL_EXTENSIONS.has(asset.extension);
-  return <article className={`asset-card ${selected ? "selected" : ""}`} onClick={onSelect} onDoubleClick={onSelect} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter") onSelect(); }}>
+  const activate = () => selectionMode ? onToggleSelection() : onSelect();
+  return <article className={`asset-card ${selected ? "selected" : ""} ${checked ? "bulk-selected" : ""}`} onClick={activate} onDoubleClick={selectionMode ? undefined : onSelect} tabIndex={0} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activate(); } }}>
     <div className={`asset-card-preview ${IMAGE_EXTENSIONS.has(asset.extension) ? "image-preview" : ""}`}>
       {isModel
         ? <ModelThumbnail asset={asset} />
         : thumbnail ? <img src={thumbnail} alt="" /> : <div className={`file-type-icon ${categoryOf(asset).toLowerCase()}`}>{iconFor(asset)}<span>.{asset.extension}</span></div>}
+      {selectionMode && <span className="card-selection-indicator" aria-hidden="true">{checked ? <CheckSquare size={18} /> : <Square size={18} />}</span>}
       <button className={`card-favorite ${asset.favorite ? "active" : ""}`} title={asset.favorite ? "Remove favorite" : "Add favorite"} onClick={(event) => { event.stopPropagation(); onFavorite(); }}><Heart size={14} fill={asset.favorite ? "currentColor" : "none"} /></button>
       {asset.tags.length > 0 && <span className="card-tag">{asset.tags[0]}</span>}
     </div>
     <div className="asset-card-info"><div className="asset-name-row"><span className="asset-inline-icon">{iconFor(asset)}</span><strong title={asset.name}>{asset.name}</strong></div><div className="asset-meta"><span>{asset.projectName}</span><span>{formatSize(asset.size)}</span></div></div>
   </article>;
+}
+
+const PALETTE_FIELDS: { key: keyof Palette; label: string }[] = [
+  { key: "primary", label: "Primary accent" },
+  { key: "secondary", label: "Secondary accent" },
+  { key: "background", label: "App background" },
+  { key: "surface", label: "Panels and cards" },
+  { key: "font", label: "Primary font" },
+  { key: "mutedFont", label: "Secondary font" },
+];
+
+function SettingsModal({ theme, palette, blenderPath, onClose, onThemeChange, onColorChange, onReset, onChooseBlender }: {
+  theme: Theme;
+  palette: Palette;
+  blenderPath: string;
+  onClose: () => void;
+  onThemeChange: (theme: Theme) => void;
+  onColorChange: (key: keyof Palette, value: string) => void;
+  onReset: () => void;
+  onChooseBlender: () => Promise<void>;
+}) {
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [onClose]);
+
+  return <div className="settings-backdrop" onMouseDown={(event) => {
+    if (event.target === event.currentTarget) onClose();
+  }}>
+    <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <header className="settings-modal-header">
+        <div><span className="settings-modal-icon"><Settings2 size={17} /></span><div><h2 id="settings-title">Settings</h2><p>Customize your workspace appearance and previews.</p></div></div>
+        <button className="icon-button" aria-label="Close settings" onClick={onClose}><X size={17} /></button>
+      </header>
+      <div className="settings-modal-content">
+        <section className="settings-section">
+          <div className="settings-section-heading"><Palette size={15} /><div><h3>Appearance</h3><p>Choose a base theme and customize its colors.</p></div></div>
+          <label className="settings-theme-select"><span>Base theme</span><select value={theme} onChange={(event) => {
+            if (event.target.value === "dark" || event.target.value === "light") onThemeChange(event.target.value);
+          }}><option value="dark">Dark</option><option value="light">Light</option></select></label>
+          <div className="palette-grid">{PALETTE_FIELDS.map(({ key, label }) => <label className="palette-field" key={key}>
+            <span>{label}</span>
+            <span className="palette-input-wrap"><input type="color" aria-label={label} value={palette[key]} onChange={(event) => onColorChange(key, event.target.value)} /><code>{palette[key].toUpperCase()}</code></span>
+          </label>)}</div>
+          <button className="text-button reset-palette" onClick={onReset}>Reset to {theme} defaults</button>
+        </section>
+        <section className="settings-section">
+          <div className="settings-section-heading"><Box size={15} /><div><h3>Model previews</h3><p>Blender is used to export .blend files for preview.</p></div></div>
+          <div className="settings-blender-row"><span className={`blender-dot ${blenderPath ? "ready" : ""}`} /><span title={blenderPath}>{blenderPath || "Blender executable not configured"}</span><button className="secondary-button compact" onClick={() => void onChooseBlender()}>{blenderPath ? "Change" : "Choose Blender"}</button></div>
+        </section>
+      </div>
+      <footer className="settings-modal-footer"><button className="primary-button" onClick={onClose}>Done</button></footer>
+    </section>
+  </div>;
 }
 
 const modelThumbnailCache = new Map<string, string>();
@@ -472,15 +754,15 @@ function ModelThumbnail({ asset }: { asset: Asset }) {
   </div>;
 }
 
-function AssetPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset; blenderPath: string; onConfigureBlender: () => Promise<void> }) {
-  if (MODEL_EXTENSIONS.has(asset.extension)) return <ModelPreview asset={asset} blenderPath={blenderPath} onConfigureBlender={onConfigureBlender} />;
+function AssetPreview({ asset, blenderPath, theme, onConfigureBlender }: { asset: Asset; blenderPath: string; theme: Theme; onConfigureBlender: () => Promise<void> }) {
+  if (MODEL_EXTENSIONS.has(asset.extension)) return <ModelPreview asset={asset} blenderPath={blenderPath} theme={theme} onConfigureBlender={onConfigureBlender} />;
   if (IMAGE_EXTENSIONS.has(asset.extension)) return <ImagePreview asset={asset} />;
   if (AUDIO_EXTENSIONS.has(asset.extension)) return <AudioPreview asset={asset} />;
   if (CODE_EXTENSIONS.has(asset.extension)) return <CodePreview asset={asset} />;
   return <div className="unsupported-preview"><PackageOpen size={30} /><span>No preview available</span></div>;
 }
 
-function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset; blenderPath: string; onConfigureBlender: () => Promise<void> }) {
+function ModelPreview({ asset, blenderPath, theme, onConfigureBlender }: { asset: Asset; blenderPath: string; theme: Theme; onConfigureBlender: () => Promise<void> }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [error, setError] = useState("");
   const [clips, setClips] = useState<string[]>([]);
@@ -489,7 +771,11 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
   const playingRef = useRef(true);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const clipsRef = useRef<THREE.AnimationClip[]>([]);
+  const sceneRef = useRef<THREE.Scene | null>(null);
   useEffect(() => { playingRef.current = playing; }, [playing]);
+  useEffect(() => {
+    if (sceneRef.current) sceneRef.current.background = new THREE.Color(theme === "light" ? "#eef0f4" : "#202125");
+  }, [theme]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -497,10 +783,9 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
     let disposed = false;
     let frame = 0;
     let mixer: THREE.AnimationMixer | null = null;
-    let action: THREE.AnimationAction | null = null;
     let root: THREE.Object3D | null = null;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#202125");
+    scene.background = new THREE.Color(theme === "light" ? "#eef0f4" : "#202125");
     scene.add(new THREE.HemisphereLight(0xc9d8ff, 0x32313d, 2.1));
     const keyLight = new THREE.DirectionalLight(0xffffff, 3.2);
     keyLight.position.set(4, 7, 5);
@@ -512,11 +797,22 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
       setError(`Could not initialize the 3D viewer: ${reason instanceof Error ? reason.message : String(reason)}`);
       return () => {};
     }
+    sceneRef.current = scene;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     const camera = new THREE.PerspectiveCamera(42, 1, 0.01, 10000);
     camera.position.set(3.2, 2.2, 4.2);
-    const controls = { dragging: false, x: 0, y: 0, yaw: Math.PI / 4, pitch: 0.32, distance: 5 };
+    const controls = {
+      dragging: false,
+      x: 0,
+      y: 0,
+      yaw: Math.PI / 4,
+      pitch: 0.32,
+      distance: 5,
+      initialDistance: 5,
+      minDistance: 0.1,
+      maxDistance: 100,
+    };
     const resize = () => {
       const width = Math.max(canvas.clientWidth, 1);
       const height = Math.max(canvas.clientHeight, 1);
@@ -532,11 +828,22 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
       controls.x = event.clientX; controls.y = event.clientY;
     };
     const onUp = () => { controls.dragging = false; };
-    const onWheel = (event: WheelEvent) => { controls.distance = THREE.MathUtils.clamp(controls.distance * (event.deltaY > 0 ? 1.1 : 0.9), 0.4, 40); };
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const deltaScale = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? canvas.clientHeight : 1;
+      const zoom = Math.exp(THREE.MathUtils.clamp(event.deltaY * deltaScale * 0.001, -2, 2));
+      controls.distance = THREE.MathUtils.clamp(controls.distance * zoom, controls.minDistance, controls.maxDistance);
+    };
+    const onDoubleClick = () => {
+      controls.distance = controls.initialDistance;
+      controls.yaw = Math.PI / 4;
+      controls.pitch = 0.32;
+    };
     canvas.addEventListener("pointerdown", onDown);
     canvas.addEventListener("pointermove", onMove);
     canvas.addEventListener("pointerup", onUp);
-    canvas.addEventListener("wheel", onWheel, { passive: true });
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("dblclick", onDoubleClick);
     const observer = new ResizeObserver(resize);
     observer.observe(canvas);
     resize();
@@ -586,19 +893,25 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
         const center = bounds.getCenter(new THREE.Vector3());
         const size = bounds.getSize(new THREE.Vector3());
         root.position.sub(center);
-        const maxDimension = Math.max(size.x, size.y, size.z, 0.1);
-        controls.distance = maxDimension * 1.7;
+        const boundsSphere = bounds.getBoundingSphere(new THREE.Sphere());
+        const radius = Math.max(boundsSphere.radius, 0.05);
+        const verticalHalfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+        const horizontalHalfFov = Math.atan(Math.tan(verticalHalfFov) * camera.aspect);
+        const fitDistance = radius / Math.sin(Math.min(verticalHalfFov, horizontalHalfFov)) * 1.15;
+        controls.initialDistance = fitDistance;
+        controls.distance = fitDistance;
+        controls.minDistance = radius * 0.12;
+        controls.maxDistance = fitDistance * 50;
         scene.add(root);
-        camera.near = maxDimension / 1000;
-        camera.far = maxDimension * 100;
+        camera.near = radius / 1000;
+        camera.far = Math.max(fitDistance * 100, radius * 100);
         camera.updateProjectionMatrix();
         if (animations.length) {
           clipsRef.current = animations;
           setClips(animations.map((clip) => clip.name || "Animation"));
           mixer = new THREE.AnimationMixer(root);
           mixerRef.current = mixer;
-          action = mixer.clipAction(animations[0]);
-          action.play();
+          mixer.clipAction(animations[0]).play();
         }
         const clock = new THREE.Clock();
         const draw = () => {
@@ -625,9 +938,11 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
       canvas.removeEventListener("pointermove", onMove);
       canvas.removeEventListener("pointerup", onUp);
       canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("dblclick", onDoubleClick);
       mixer?.stopAllAction();
       mixerRef.current = null;
       clipsRef.current = [];
+      if (sceneRef.current === scene) sceneRef.current = null;
       if (root) {
         scene.remove(root);
         root.traverse((object) => {
@@ -658,7 +973,7 @@ function ModelPreview({ asset, blenderPath, onConfigureBlender }: { asset: Asset
     {error ?     <div className="preview-error"><Box size={22} /><span>{error}</span>{asset.extension === "blend" && <button className="text-button" onClick={() => void onConfigureBlender()}>Configure Blender</button>}</div> :
       <div className="model-controls">
         {clips.length > 0 ? <><button className="play-button" title={playing ? "Pause animation" : "Play animation"} onClick={() => setPlaying((value) => !value)}>{playing ? "Ⅱ" : "▶"}</button><select value={selectedClip || clips[0]} onChange={(event) => void changeClip(event.target.value)}>{clips.map((clip) => <option key={clip}>{clip}</option>)}</select></> : <span className="static-model-label">{asset.extension === "obj" ? "STATIC · OBJ" : "3D MODEL"}</span>}
-        <span className="drag-hint">Drag to orbit · scroll to zoom</span>
+        <span className="drag-hint">Drag to orbit · scroll to zoom · double-click to reset</span>
       </div>}
   </div>;
 }

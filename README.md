@@ -7,17 +7,21 @@ Asset Vault is a Windows desktop library for organizing assets from multiple Uni
 - Add individual Unity project folders or scan a parent folder for Unity projects.
 - Clone public GitHub repositories with Git; repositories are cloned into a folder you choose.
 - Browse and search models, images, audio, and source files across projects.
-- Preview FBX, OBJ, glTF, and GLB models in an interactive 3D viewer. Embedded FBX/glTF animations can be played; OBJ is static.
+- Render at most 48 asset cards at a time, with pagination for large libraries.
+- Filter file names and extensions with a case-insensitive regular expression (for example `\.(fbx|obj)$`).
+- Preview FBX, OBJ, glTF, and GLB models in an interactive 3D viewer. Zoom scales to model size; double-click to reset the view. Embedded FBX/glTF animations can be played; OBJ is static.
 - Preview `.blend` files by exporting them to a cached glTF preview with Blender.
 - Zoom into images and select frames from sprite sheets; play audio; inspect syntax-highlighted scripts.
 - Add tags, favorites, and named collections. The catalog and organization metadata remain local to this computer.
+- Select multiple assets to archive them out of normal browsing/search, or restore them from the Archived tab.
+- Customize the dark or light theme, including primary/secondary accents, backgrounds, panel surfaces, and font colors in Settings.
 
 ## Requirements
 
 - Windows 10 or later.
 - Node.js 20+ and npm for development.
 - Git installed and available on `PATH` to clone public repositories.
-- Blender installed for `.blend` previews. In Asset Vault, use the Blender setting in the lower-left sidebar to select `blender.exe`.
+- Blender installed for `.blend` previews. Open Settings from the left activity bar to select `blender.exe`.
 
 ## Run locally
 
@@ -26,7 +30,24 @@ npm install
 npm run dev
 ```
 
-For a renderer production build, run `npm run build`. The development script launches Vite and Electron together.
+The development script launches Vite and Electron together. To build a Windows installer:
+
+```powershell
+npm install
+npm run dist:win
+```
+
+The NSIS installer is written to `release\Asset Vault-0.2.0-Setup.exe`. Run it to install Asset Vault; the installer lets you choose the install directory. The installer is not code-signed, so Windows may show a SmartScreen warning.
+
+## Update an existing installation
+
+1. Close Asset Vault.
+2. Obtain the new `Asset Vault-0.2.0-Setup.exe` installer from the release's `release` folder.
+3. Run the installer and follow the prompts. Keep the existing installation; do not uninstall first.
+
+The installer uses the same application ID, so it updates the existing install. Your project list, tags, favorites, archive state, and preferences are stored separately in the current Windows user's application data and are not removed by an app update. To build an update yourself, use the build instructions above; bump `version` in `package.json` for each release.
+
+To build only the renderer without packaging an installer, run `npm run build`.
 
 ## Notes
 
