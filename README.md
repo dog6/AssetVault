@@ -4,6 +4,9 @@ This project was built with assistance from GPT-6
 
 Asset Vault is a Windows desktop library for organizing assets from multiple Unity projects. It uses Electron, React, Three.js, and a local JSON catalog stored in Electron's application-data folder.
 
+<img width="2557" height="1386" alt="image" src="https://github.com/user-attachments/assets/0583ae96-eeaf-4a20-9d0e-fcf8e7aae03d" />
+
+
 ## Features
 
 - Add individual Unity project folders or scan a parent folder for Unity projects.
